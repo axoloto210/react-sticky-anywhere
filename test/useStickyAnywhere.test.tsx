@@ -3,7 +3,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { version as reactDomVersion } from "react-dom";
 import { createRoot } from "react-dom/client";
 import type { Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, inject, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, inject, test, vi } from "vitest";
 import { page } from "vitest/browser";
 import { useStickyAnywhere } from "../src";
 import type { UseStickyAnywhereOptions } from "../src";
@@ -40,6 +40,13 @@ css.textContent = `
 document.head.appendChild(css);
 
 const RealIntersectionObserver = window.IntersectionObserver;
+const RealResizeObserver = window.ResizeObserver;
+
+const stopScrollAnchoring = () => {
+  document.documentElement.style.overflowAnchor = "none";
+  document.body.style.overflowAnchor = "none";
+};
+const triggers = () => document.getElementById("h")!.previousElementSibling!.childElementCount;
 
 let root: Root;
 let container: HTMLElement;
@@ -61,7 +68,11 @@ beforeEach(async () => {
 afterEach(() => {
   root.unmount();
   window.IntersectionObserver = RealIntersectionObserver;
+  window.ResizeObserver = RealResizeObserver;
+  vi.restoreAllMocks();
   container.remove();
+  document.documentElement.style.overflowAnchor = "";
+  document.body.style.overflowAnchor = "";
   window.scrollTo(0, 0);
 });
 
@@ -120,7 +131,7 @@ function Page({
 }
 
 interface Case {
-  opts: { top?: number; bottom?: number };
+  opts: Omit<UseStickyAnywhereOptions, "disabled">;
   before?: number;
   className?: string;
   headerStyle?: CSSProperties;
@@ -226,6 +237,7 @@ const centered400 = (viewportWidth: number) => ({ left: (viewportWidth - 400) / 
 
 const sweepCases: Record<string, Case> = {
   "top: 0": { opts: { top: 0 } },
+  "top offset below where the element starts": { opts: { top: 300 } },
   "top offset with an inline margin": {
     opts: { top: 60 },
     headerStyle: { padding: "0 20px", border: "2px solid", margin: "8px 16px" },
@@ -403,11 +415,14 @@ describe.each([
     window.scrollTo(0, 300);
     await frames(10);
     expect(last(commits)!.isSticky).toBe(true);
+    let mark = commits.length;
     setDisabled(true);
     await frames(10);
+    expect(commits.slice(mark)).not.toContainEqual(expect.objectContaining({ isSticky: true }));
+    expect(commits.slice(mark)).not.toContainEqual(expect.objectContaining({ position: "fixed" }));
     window.scrollTo(0, 0);
     await frames(10);
-    let mark = commits.length;
+    mark = commits.length;
     setDisabled(false);
     await frames(15);
     expect(commits.slice(mark)).not.toContainEqual(expect.objectContaining({ isSticky: true }));
@@ -457,6 +472,180 @@ describe.each([
     expect(largestBatch).toBeGreaterThanOrEqual(2);
     expect(last(history)).toBe(false);
     expect(round(rect("h").top)).toBe(200);
+  });
+
+  describe("follows layout shifts that move it without any scrolling", () => {
+    test.each([
+      { direction: "top", opts: { top: 60 }, line: 60, edges: [100, 61, 59, 61, 1600, -500, 1600] },
+      { direction: "bottom", opts: { bottom: 20 }, line: 580, edges: [500, 579, 581, 579, -1000, 1600, -1000] },
+    ])("$direction", async ({ direction, opts, line, edges }) => {
+      const sy = 1500;
+      const edgeOf = (r: DOMRect) => (direction === "top" ? r.top : r.bottom);
+      renderCase({ opts, before: 0 }, true);
+      await frames(5);
+      const base = edgeOf(rect("h"));
+      const at = (edge: number): Case => ({ opts, before: edge - base + sy });
+      stopScrollAnchoring();
+      renderCase(at(edges[0]!), false);
+      await frames(5);
+      window.scrollTo(0, sy);
+      await frames(10);
+
+      let scrolls = 0;
+      const count = () => scrolls++;
+      window.addEventListener("scroll", count);
+      const failures: string[] = [];
+      for (const edge of edges) {
+        renderCase(at(edge), false);
+        await frames(10);
+        const actual = edgeOf(rect("h"));
+        const expected = direction === "top" ? Math.max(line, edge) : Math.min(line, edge);
+        if (!near(actual, expected)) failures.push(`moved to ${edge}: ${direction}=${round(actual)}, expected ${expected}`);
+      }
+      window.removeEventListener("scroll", count);
+      expect(failures).toEqual([]);
+      expect({ scrolls, scrollY: window.scrollY }).toEqual({ scrolls: 0, scrollY: sy });
+    });
+  });
+
+  test("re-places its trigger when it grows before sticking", async () => {
+    const sy = 1500;
+    const grown = (height: number): Case => ({ opts: { bottom: 20 }, before: 540 - 50 + sy, headerStyle: { height } });
+    stopScrollAnchoring();
+    renderCase(grown(50), false);
+    await frames(5);
+    window.scrollTo(0, sy);
+    await frames(10);
+    expect(round(rect("h").bottom)).toBe(540);
+    renderCase(grown(100), false);
+    await frames(10);
+    expect(getComputedStyle(document.getElementById("h")!).position).toBe("fixed");
+    expect(round(rect("h").bottom)).toBe(580);
+  });
+
+  test("re-places its trigger when a viewport resize moves it", async () => {
+    renderCase({ opts: { top: 0 }, before: 1000, headerStyle: { marginTop: "10vh" } }, false);
+    await frames(10);
+    await page.viewport(VIEWPORT.width, 400);
+    await frames(10);
+    const flowTop = rect("h").top + window.scrollY;
+    expect(round(flowTop)).toBe(1040);
+    for (const [y, expected] of [
+      [flowTop - 10, 10],
+      [flowTop + 10, 0],
+      [flowTop - 10, 10],
+    ] as const) {
+      window.scrollTo(0, y);
+      await frames(10);
+      expect(round(rect("h").top)).toBe(expected);
+    }
+  });
+
+  describe("picks up a new offset while mounted", () => {
+    test.each([
+      {
+        direction: "top",
+        before: 1600,
+        steps: [
+          { opts: { top: 60 }, at: 100 },
+          { opts: { top: 120 }, at: 120 },
+          { opts: { top: 60 }, at: 100 },
+        ],
+      },
+      {
+        direction: "bottom",
+        before: 1990,
+        steps: [
+          { opts: { bottom: 20 }, at: 540 },
+          { opts: { bottom: 80 }, at: 520 },
+          { opts: { bottom: 20 }, at: 540 },
+        ],
+      },
+    ])("$direction", async ({ direction, before, steps }) => {
+      const sy = 1500;
+      renderCase({ opts: steps[0]!.opts, before }, false);
+      await frames(5);
+      window.scrollTo(0, sy);
+      await frames(10);
+      for (const { opts, at } of steps) {
+        renderCase({ opts, before }, false);
+        await frames(10);
+        const r = rect("h");
+        expect(round(direction === "top" ? r.top : r.bottom)).toBe(at);
+        expect(triggers()).toBe(1);
+      }
+    });
+  });
+
+  describe("applies zIndex only while stuck", () => {
+    test.each([
+      { name: "default", opts: { top: 0 }, zIndex: "1" },
+      { name: "custom", opts: { top: 0, zIndex: 7 }, zIndex: "7" },
+    ])("$name", async ({ opts, zIndex }) => {
+      const z = () => getComputedStyle(document.getElementById("h")!).zIndex;
+      renderCase({ opts }, false);
+      await frames(10);
+      expect(z()).toBe("auto");
+      window.scrollTo(0, 300);
+      await frames(10);
+      expect(z()).toBe(zIndex);
+    });
+  });
+
+  test("leaves no listeners, observers, or triggers behind", async () => {
+    const live = new Set<object>();
+    window.IntersectionObserver = class extends RealIntersectionObserver {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        super(callback, options);
+        live.add(this);
+      }
+      disconnect() {
+        live.delete(this);
+        super.disconnect();
+      }
+    };
+    window.ResizeObserver = class extends RealResizeObserver {
+      constructor(callback: ResizeObserverCallback) {
+        super(callback);
+        live.add(this);
+      }
+      disconnect() {
+        live.delete(this);
+        super.disconnect();
+      }
+    };
+    const added = vi.spyOn(window, "addEventListener");
+    const removed = vi.spyOn(window, "removeEventListener");
+    const listeners = () => {
+      const net = new Map<unknown, number>();
+      for (const [type, listener] of added.mock.calls) {
+        if (type === "scroll" || type === "resize") net.set(listener, (net.get(listener) ?? 0) + 1);
+      }
+      for (const [type, listener] of removed.mock.calls) {
+        if (type === "scroll" || type === "resize") net.set(listener, (net.get(listener) ?? 0) - 1);
+      }
+      return [...net.values()].filter((n) => n > 0).length;
+    };
+    const state = () => ({ observers: live.size, listeners: listeners(), triggers: triggers() });
+    const active = { observers: 2, listeners: 2, triggers: 1 };
+
+    renderCase({ opts: { top: 0 } }, false);
+    await frames(10);
+    window.scrollTo(0, 300);
+    await frames(10);
+    expect(state()).toEqual(active);
+    renderCase({ opts: { top: 10 } }, false);
+    await frames(10);
+    expect(state()).toEqual(active);
+    renderCase({ opts: { top: 10 } }, true);
+    await frames(10);
+    expect(state()).toEqual({ observers: 0, listeners: 0, triggers: 0 });
+    renderCase({ opts: { top: 0 } }, false);
+    await frames(10);
+    expect(state()).toEqual(active);
+    render(null);
+    await frames(5);
+    expect({ observers: live.size, listeners: listeners() }).toEqual({ observers: 0, listeners: 0 });
   });
 
   describe("falls back to the implicit root where a Document root is rejected", () => {
