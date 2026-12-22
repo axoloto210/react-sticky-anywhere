@@ -1,6 +1,6 @@
 {
   "name": "react-sticky-anywhere",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "A React hook that provides position:sticky behavior using Intersection Observer and position:fixed, unaffected by ancestor overflow properties",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
@@ -31,6 +31,8 @@
   "scripts": {
     "build": "tsup",
     "dev": "tsup --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -45,13 +47,26 @@
   "author": "うぱ (https://github.com/axoloto210/)",
   "license": "MIT",
   "peerDependencies": {
-    "react": ">=18.0.0",
-    "react-dom": ">=18.0.0"
+    "react": ">=18.0.0"
   },
   "devDependencies": {
     "@types/react": "^18.0.0",
+    "@types/react-dom": "^18.0.0",
+    "@vitest/browser-playwright": "^5.1.2",
+    "playwright": "^1.66.1",
     "react": "^18.0.0",
+    "react-19": "npm:react@^19.3.1",
+    "react-dom": "^18.0.0",
+    "react-dom-19": "npm:react-dom@^19.3.1",
     "tsup": "^8.0.0",
-    "typescript": "^5.0.0"
+    "typescript": "^5.0.0",
+    "vitest": "^5.1.2"
+  },
+  "pnpm": {
+    "peerDependencyRules": {
+      "allowedVersions": {
+        "react-dom@19>react": "18"
+      }
+    }
   }
 }

@@ -1,5 +1,9 @@
 import type { CSSProperties, RefObject } from "react";
 
+type ElementRefObject<T> = null extends RefObject<HTMLElement>["current"]
+  ? RefObject<T>
+  : RefObject<T | null>;
+
 export interface UseStickyAnywhereOptions {
   /**
    * Offset from the top of the viewport (in pixels).
@@ -36,12 +40,12 @@ export interface UseStickyAnywhereReturn<
    * Ref to attach to a sentinel/placeholder element.
    * This element marks the original position and preserves layout space when sticky.
    */
-  sentinelRef: RefObject<SentinelElement>;
+  sentinelRef: ElementRefObject<SentinelElement>;
 
   /**
    * Ref to attach to the sticky content element.
    */
-  stickyRef: RefObject<StickyElement>;
+  stickyRef: ElementRefObject<StickyElement>;
 
   /**
    * Whether the element is currently in sticky (fixed) state.

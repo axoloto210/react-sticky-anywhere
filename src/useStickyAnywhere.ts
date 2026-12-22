@@ -1,12 +1,83 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import type { UseStickyAnywhereOptions, UseStickyAnywhereReturn } from "./types";
 
-interface Dimensions {
-  width: number;
-  height: number;
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+const px = (value: string) => parseFloat(value) || 0;
+
+const UNBOUNDED_MARGIN_PX = 1e6;
+
+interface Geometry {
   left: number;
+  width: number;
+  topEdge: number;
+  bottomEdge: number;
+  marginBottom: number;
 }
+
+function measure(sentinel: HTMLElement, element: HTMLElement): Geometry {
+  const sentinelRect = sentinel.getBoundingClientRect();
+  const rect = element.getBoundingClientRect();
+
+  return {
+    left: rect.left,
+    width: rect.width,
+    topEdge: rect.top - sentinelRect.top,
+    bottomEdge: rect.bottom - sentinelRect.top,
+    marginBottom: px(window.getComputedStyle(element).marginBottom),
+  };
+}
+
+interface Compensation {
+  left: number;
+  vertical: number;
+  width: number;
+}
+
+const noCompensation: Compensation = { left: 0, vertical: 0, width: 0 };
+
+function compensationFor(
+  element: HTMLElement,
+  direction: "top" | "bottom"
+): Compensation {
+  const style = window.getComputedStyle(element);
+  return {
+    left: -px(style.marginLeft),
+    vertical: -px(direction === "top" ? style.marginTop : style.marginBottom),
+    width:
+      style.boxSizing === "border-box"
+        ? 0
+        : -(
+            px(style.paddingLeft) +
+            px(style.paddingRight) +
+            px(style.borderLeftWidth) +
+            px(style.borderRightWidth)
+          ),
+  };
+}
+
+function createIntersectionObserver(
+  callback: IntersectionObserverCallback,
+  rootMargin: string
+): IntersectionObserver {
+  try {
+    return new IntersectionObserver(callback, {
+      root: document,
+      threshold: 0,
+      rootMargin,
+    });
+  } catch {
+    return new IntersectionObserver(callback, { threshold: 0, rootMargin });
+  }
+}
+
+const basePlaceholderStyle: CSSProperties = {
+  visibility: "hidden",
+  position: "relative",
+  display: "flow-root",
+};
 
 export function useStickyAnywhere<
   SentinelElement extends HTMLElement = HTMLDivElement,
@@ -23,152 +94,161 @@ export function useStickyAnywhere<
   const sentinelRef = useRef<SentinelElement>(null);
   const stickyRef = useRef<StickyElement>(null);
   const isStickyRef = useRef(false);
-  const dimensionsRef = useRef<Dimensions | null>(null);
+  const geometryRef = useRef<Geometry | null>(null);
 
+  const [sentinel, setSentinel] = useState<SentinelElement | null>(null);
+  const [stickyElement, setStickyElement] = useState<StickyElement | null>(
+    null
+  );
   const [isSticky, setIsSticky] = useState(false);
-  const [dimensions, setDimensions] = useState<Dimensions | null>(null);
+  const [dimensions, setDimensions] = useState<Geometry | null>(null);
+  const [remeasuring, setRemeasuring] = useState(false);
+  const [compensation, setCompensation] =
+    useState<Compensation>(noCompensation);
 
   useEffect(() => {
-    if (disabled || isSticky) return;
-    const el = stickyRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const dims = { width: rect.width, height: rect.height, left: rect.left };
-    dimensionsRef.current = dims;
-    setDimensions(dims);
-  }, [disabled, isSticky]);
+    setSentinel(sentinelRef.current);
+    setStickyElement(stickyRef.current);
+  });
 
   useEffect(() => {
-    if (disabled || typeof window === "undefined") return;
-
-    const sentinel = sentinelRef.current;
-    if (!sentinel) return;
+    if (disabled || !sentinel || !stickyElement) {
+      isStickyRef.current = false;
+      setIsSticky(false);
+      return;
+    }
 
     const trigger = document.createElement("div");
     trigger.setAttribute("aria-hidden", "true");
     trigger.style.cssText =
-      "position:absolute;top:0;left:0;width:1px;height:1px;overflow:hidden;pointer-events:none;visibility:hidden;";
+      "position:absolute;top:0;left:0;width:1px;height:0;pointer-events:none;visibility:hidden;";
     sentinel.appendChild(trigger);
+
+    const placeTrigger = () => {
+      if (!isStickyRef.current) {
+        geometryRef.current = measure(sentinel, stickyElement);
+      }
+      const geometry = geometryRef.current;
+      if (!geometry) return;
+      const edge =
+        direction === "top" ? geometry.topEdge : geometry.bottomEdge;
+      trigger.style.top = `${edge}px`;
+    };
+    placeTrigger();
 
     const rootMargin =
       direction === "top"
-        ? `-${offset}px 0px 0px 0px`
-        : `0px 0px -${offset}px 0px`;
+        ? `${-offset}px 0px ${UNBOUNDED_MARGIN_PX}px 0px`
+        : `${UNBOUNDED_MARGIN_PX}px 0px ${-offset}px 0px`;
 
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (!entry) return;
+    const update = (shouldStick: boolean) => {
+      if (shouldStick === isStickyRef.current) return;
+      if (shouldStick) {
+        placeTrigger();
+        setDimensions(geometryRef.current);
+      }
+      isStickyRef.current = shouldStick;
+      setIsSticky(shouldStick);
+    };
 
-        const rect = entry.boundingClientRect;
-        let shouldStick: boolean;
+    const viewportBottom = () =>
+      document.documentElement.clientHeight - offset;
 
-        if (direction === "top") {
-          shouldStick = !entry.isIntersecting && rect.top < offset;
-        } else {
-          const viewportHeight =
-            entry.rootBounds?.height ?? window.innerHeight;
-          shouldStick =
-            !entry.isIntersecting && rect.top > viewportHeight - offset;
-        }
+    const isPastLine = (triggerTop: number, rootBottom: number) =>
+      direction === "top" ? triggerTop < offset : triggerTop > rootBottom;
 
-        if (shouldStick !== isStickyRef.current) {
-          if (shouldStick) {
-            const el = stickyRef.current;
-            if (el) {
-              const r = el.getBoundingClientRect();
-              const dims = {
-                width: r.width,
-                height: r.height,
-                left: r.left,
-              };
-              dimensionsRef.current = dims;
-              setDimensions(dims);
-            }
-          }
-          isStickyRef.current = shouldStick;
-          setIsSticky(shouldStick);
-        }
-      },
-      { threshold: 0, rootMargin }
-    );
+    const observer = createIntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      update(
+        !entry.isIntersecting &&
+          isPastLine(
+            entry.boundingClientRect.top,
+            entry.rootBounds?.bottom ?? viewportBottom()
+          )
+      );
+    }, rootMargin);
 
     observer.observe(trigger);
 
-    return () => {
-      observer.disconnect();
-      trigger.remove();
+    const handleScroll = () => {
+      update(isPastLine(trigger.getBoundingClientRect().top, viewportBottom()));
     };
-  }, [direction, offset, disabled]);
+    window.addEventListener("scroll", handleScroll, { passive: true });
 
-  useEffect(() => {
-    if (disabled || typeof window === "undefined") return;
+    const resizeObserver =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(placeTrigger);
+    resizeObserver?.observe(sentinel);
+    resizeObserver?.observe(stickyElement);
 
     const handleResize = () => {
-      if (!isStickyRef.current) {
-        const el = stickyRef.current;
-        if (el) {
-          const rect = el.getBoundingClientRect();
-          const dims = {
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-          };
-          dimensionsRef.current = dims;
-          setDimensions(dims);
-        }
+      if (isStickyRef.current) {
+        setRemeasuring(true);
       } else {
-        const sentinel = sentinelRef.current;
-        if (sentinel) {
-          const rect = sentinel.getBoundingClientRect();
-          setDimensions((prev) =>
-            prev ? { ...prev, width: rect.width, left: rect.left } : prev
-          );
-        }
+        placeTrigger();
       }
     };
-
     window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
-  }, [disabled]);
 
-  const stickyStyle: CSSProperties =
-    isSticky && dimensions
-      ? {
-          position: "fixed",
-          ...(direction === "top" ? { top: offset } : { bottom: offset }),
-          left: dimensions.left,
-          width: dimensions.width,
-          zIndex,
-        }
-      : {};
+    return () => {
+      observer.disconnect();
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("scroll", handleScroll);
+      trigger.remove();
+    };
+  }, [sentinel, stickyElement, direction, offset, disabled]);
 
-  const placeholderStyle: CSSProperties =
-    isSticky && dimensions
-      ? {
-          height: dimensions.height,
-          visibility: "hidden",
-          position: "relative",
-          overflow: "hidden",
-        }
-      : {
-          height: 0,
-          visibility: "hidden",
-          position: "relative",
-          overflow: "hidden",
-        };
+  useIsomorphicLayoutEffect(() => {
+    if (!remeasuring) return;
+    if (sentinel && stickyElement) {
+      const { left, width } = measure(sentinel, stickyElement);
+      setDimensions((prev) => (prev ? { ...prev, left, width } : prev));
+    }
+    setRemeasuring(false);
+  }, [remeasuring, sentinel, stickyElement]);
+
+  const stuck = !disabled && isSticky && !remeasuring ? dimensions : null;
+
+  useIsomorphicLayoutEffect(() => {
+    if (!stuck || !stickyElement) return;
+    const next = compensationFor(stickyElement, direction);
+    setCompensation((prev) =>
+      prev.left === next.left &&
+      prev.vertical === next.vertical &&
+      prev.width === next.width
+        ? prev
+        : next
+    );
+  });
+
+  const stickyStyle: CSSProperties = stuck
+    ? {
+        position: "fixed",
+        ...(direction === "top"
+          ? { top: offset + compensation.vertical }
+          : { bottom: offset + compensation.vertical }),
+        left: stuck.left + compensation.left,
+        width: stuck.width + compensation.width,
+        zIndex,
+      }
+    : {};
+
+  const placeholderStyle: CSSProperties = stuck
+    ? {
+        ...basePlaceholderStyle,
+        height: Math.max(0, stuck.bottomEdge),
+        marginBottom: stuck.marginBottom,
+      }
+    : { ...basePlaceholderStyle, height: 0 };
 
   return {
     sentinelRef,
     stickyRef,
     isSticky: disabled ? false : isSticky,
-    stickyStyle: disabled ? {} : stickyStyle,
-    placeholderStyle: disabled
-      ? {
-          height: 0,
-          visibility: "hidden",
-          position: "relative",
-          overflow: "hidden",
-        }
-      : placeholderStyle,
+    stickyStyle,
+    placeholderStyle,
   };
 }
